@@ -155,13 +155,20 @@ export function webhookFailureDraft(r: Any, now: Date): AlertDraft {
   }
 }
 
+/**
+ * Order-of-magnitude bucket of a spike, so a spike that gets ~10x worse in the same 24 h re-alerts instead of
+ * being silenced by the stage-only dedupe. 5 failures → b0, 50 → b1, 500 → b2. Stateless (no "previous" needed).
+ */
+export const spikeBucket = (failures: number) => `b${Math.floor(Math.log10(Math.max(1, failures)))}`
+
 export function spikeDraft(r: Any, now: Date): AlertDraft {
   const rate = Number(r.baseline_rate_per_hour)
   return {
     tenantId: r.tenant_id,
     kind: "failure_rate_spike",
     severity: "critical",
-    dedupeKey: r.stage,
+    // stage + magnitude bucket: the first spike alerts, and a 10x-worse one re-alerts within the 24 h window.
+    dedupeKey: `${r.stage}:${spikeBucket(Number(r.failures))}`,
     title: `Failure spike at the ${r.stage} stage — ${plural(r.failures, "failure")} in the last hour`,
     body: [
       `${plural(r.failures, "purchase-attempt failure")} at the ${r.stage} stage between ${hhmm(r.window_start)} and ` +

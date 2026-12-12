@@ -6,7 +6,7 @@
 import { assert, assertEquals, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts"
 import { type ChannelDeps, dispatchAlert, type StoredAlert, telegramRequest, telegramText } from "../_shared/alert-channels.ts"
 import { hourKey, paywallSilentDraft, releaseRegressionDraft, signInFailingDraft } from "../attempt-alerts/analytics-rules.ts"
-import { channelHealthDraft, runCritical } from "../attempt-alerts/engine.ts"
+import { channelHealthDraft, runCritical, spikeBucket, spikeDraft } from "../attempt-alerts/engine.ts"
 
 const NOW = new Date("2026-11-28T10:07:00.000Z")
 const T = "11111111-1111-4111-8111-111111111111"
@@ -186,6 +186,19 @@ Deno.test("runCritical: evaluates the three 224 rules with the contract paramete
   assertEquals(args("analytics_alert_paywall_silent").p_min_baseline, 5)
   assertEquals(r.created, 2)
   assert(r.deliveries_failed >= 2, "telegram 500s counted as failed deliveries, run still ok")
+})
+
+// ── failure_rate_spike escalation (dedupe by stage + magnitude) ───────────────────────────────────────
+Deno.test("spikeBucket: order-of-magnitude buckets, so a 10x-worse spike re-alerts", () => {
+  assertEquals(spikeBucket(5), "b0")
+  assertEquals(spikeBucket(49), "b1")
+  assertEquals(spikeBucket(500), "b2")
+  // same stage, same magnitude → same dedupe key (silenced); 10x worse → a new key (re-alerts).
+  const spike = (failures: number) =>
+    spikeDraft({ tenant_id: T, stage: "checkout", failures, baseline_rate_per_hour: 1, window_start: NOW.toISOString(), window_end: NOW.toISOString() }, NOW).dedupeKey
+  assertEquals(spike(6), spike(8))
+  assert(spike(6) !== spike(80), "a 10x-worse spike must get a fresh dedupe key")
+  assertEquals(spike(80), "checkout:b1")
 })
 
 // ── channel_health (migration 243) ────────────────────────────────────────────────────────────────────
