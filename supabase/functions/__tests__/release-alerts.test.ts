@@ -6,7 +6,7 @@
 import { assert, assertEquals, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts"
 import { type ChannelDeps, dispatchAlert, type StoredAlert, telegramRequest, telegramText } from "../_shared/alert-channels.ts"
 import { hourKey, paywallSilentDraft, releaseRegressionDraft, signInFailingDraft } from "../attempt-alerts/analytics-rules.ts"
-import { channelHealthDraft, runCritical, spikeBucket, spikeDraft } from "../attempt-alerts/engine.ts"
+import { channelHealthDraft, runCritical, runDigest, spikeBucket, spikeDraft } from "../attempt-alerts/engine.ts"
 
 const NOW = new Date("2026-11-28T10:07:00.000Z")
 const T = "11111111-1111-4111-8111-111111111111"
@@ -226,4 +226,62 @@ Deno.test("runCritical: raises channel_health when alert_channel_health returns 
   const args = db.calls.find((c) => c.fn === "alert_channel_health")!.args
   assertEquals(args.p_window_min, 360)
   assertEquals(args.p_min_alerts, 2)
+})
+
+// ── #5 per-tenant threshold overrides (migration 244) ─────────────────────────────────────────────────
+const spikeRow = (failures: number) => ({
+  tenant_id: T, stage: "checkout", failures, baseline_rate_per_hour: 1,
+  window_start: NOW.toISOString(), window_end: NOW.toISOString(), top_error_classes: [],
+})
+
+Deno.test("runCritical: a per-tenant override RAISES the floor and suppresses a quieter spike", async () => {
+  const db = fakeDb({
+    attempt_failure_spikes_current_hour: [spikeRow(20)],
+    alert_threshold_overrides: [{ tenant_id: T, overrides: { alerts_spike_min_failures: 50 } }],
+  })
+  const r = await runCritical(db, NOW, fetchThat(200))
+  assertEquals(r.errors, [])
+  assert(!db.recorded.some((a) => a.p_kind === "failure_rate_spike"), "20 failures < the tenant's floor of 50 → suppressed")
+})
+
+Deno.test("runCritical: the same spike alerts at the default floor when there is no override", async () => {
+  const db = fakeDb({ attempt_failure_spikes_current_hour: [spikeRow(20)] })
+  const r = await runCritical(db, NOW, fetchThat(200))
+  assertEquals(r.errors, [])
+  assert(db.recorded.some((a) => a.p_kind === "failure_rate_spike"), "20 ≥ the default floor of 5 → alerts")
+})
+
+// ── #7 daily-digest cadence (migration 244) ───────────────────────────────────────────────────────────
+const digestRow = (count: number, start: string, end: string) =>
+  ({ tenant_id: T, count, window_start: start, window_end: end, reasons: [], top_codes: {}, by_provider: {}, by_plan: {} })
+
+Deno.test("runDigest: a daily-cadence tenant is skipped at the hourly run", async () => {
+  const db = fakeDb({
+    attempt_daily_digest_tenants: [{ tenant_id: T }],
+    attempt_hourly_abandon_summary: [digestRow(3, NOW.toISOString(), NOW.toISOString())],
+  })
+  const r = await runDigest(db, NOW, fetchThat(200)) // NOW = 10:07 UTC, not the daily hour
+  assertEquals(r.errors, [])
+  assert(!db.recorded.some((a) => a.p_kind === "abandon_digest"), "daily tenant must not get the hourly digest")
+})
+
+Deno.test("runDigest: at the daily hour a daily tenant gets a day digest keyed day-… titled 'on <date>'", async () => {
+  const nine = new Date("2026-11-28T09:30:00.000Z")
+  const db = fakeDb({
+    attempt_daily_digest_tenants: [{ tenant_id: T }],
+    attempt_daily_abandon_summary: [digestRow(12, "2026-11-27T00:00:00.000Z", "2026-11-28T00:00:00.000Z")],
+  })
+  const r = await runDigest(db, nine, fetchThat(200))
+  assertEquals(r.errors, [])
+  const rec = db.recorded.find((a) => a.p_kind === "abandon_digest")
+  assert(rec, "daily tenant gets a daily abandon digest at 09:xx UTC")
+  assertEquals(rec!.p_dedupe_key, "day-2026-11-27")
+  assertStringIncludes(String(rec!.p_title), "on 2026-11-27 (UTC)")
+})
+
+Deno.test("runDigest: an hourly-cadence tenant still gets the hourly digest", async () => {
+  const db = fakeDb({ attempt_hourly_decline_summary: [digestRow(4, NOW.toISOString(), NOW.toISOString())] })
+  const r = await runDigest(db, NOW, fetchThat(200))
+  assertEquals(r.errors, [])
+  assert(db.recorded.some((a) => a.p_kind === "decline_digest"), "no daily opt-in → hourly digest as before")
 })
