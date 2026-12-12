@@ -240,6 +240,33 @@ export function reasonLine(x: ExplainedReason): string {
   ].filter(Boolean).join("\n")
 }
 
+/**
+ * The owner's alerts are not getting through: in the window, every external-channel delivery failed and none
+ * was delivered. Inbox-visible (tenant_alerts is read directly), dedupe one per tenant per day. Never
+ * suppressible — the one alert that says alerting is broken. Source: alert_channel_health (migration 243).
+ */
+export function channelHealthDraft(r: Any, now: Date): AlertDraft {
+  const channels = Array.isArray(r.channels) && r.channels.length ? ` (${r.channels.join(", ")})` : ""
+  return {
+    tenantId: r.tenant_id,
+    kind: "channel_health",
+    severity: "critical",
+    dedupeKey: `day-${now.toISOString().slice(0, 10)}`,
+    title: "Alerts aren't being delivered",
+    body: [
+      `${plural(Number(r.alerts), "alert")} in the last ${knob("alerts_channel_health_window_min")} minutes could not ` +
+      `reach any of your external channels${channels} — every attempt failed. You are reading this in the dashboard ` +
+      `inbox because that is the only channel still working.`,
+      `Check Settings ▸ Alert channels: a rotated Slack URL, a changed webhook secret or a bouncing owner email are the usual causes.`,
+    ].join("\n"),
+    payload: {
+      alerts: Number(r.alerts), failed_deliveries: Number(r.failed_deliveries), channels: r.channels ?? [],
+      window_start: r.first_at, window_end: r.last_at,
+    },
+    at: now,
+  }
+}
+
 // ── Runs ────────────────────────────────────────────────────────────────────────────────────────────────
 
 async function retryInto(db: Any, result: AlertRunResult, deps: ChannelDeps) {
@@ -290,6 +317,17 @@ export async function runCritical(db: Any, now: Date, deps: ChannelDeps = {}): P
     { p_window_minutes: knob("alerts_signin_window_min"), p_min_fails: knob("alerts_signin_min_fails") }, signInFailingDraft)
   await analytics("paywall_silent", "analytics_alert_paywall_silent",
     { p_window_minutes: knob("alerts_silent_window_min"), p_min_baseline: knob("alerts_silent_min_baseline") }, paywallSilentDraft)
+  await rule(result, "channel_health", async () => {
+    for (
+      const r of await rpcRows(db, "alert_channel_health", {
+        p_now: iso,
+        p_window_min: knob("alerts_channel_health_window_min"),
+        p_min_alerts: knob("alerts_channel_health_min_alerts"),
+      })
+    ) {
+      await raise(db, result, channelHealthDraft(r, now), d)
+    }
+  })
   await retryInto(db, result, d)
   return result
 }

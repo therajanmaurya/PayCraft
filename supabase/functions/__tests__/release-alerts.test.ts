@@ -6,7 +6,7 @@
 import { assert, assertEquals, assertStringIncludes } from "https://deno.land/std@0.224.0/assert/mod.ts"
 import { type ChannelDeps, dispatchAlert, type StoredAlert, telegramRequest, telegramText } from "../_shared/alert-channels.ts"
 import { hourKey, paywallSilentDraft, releaseRegressionDraft, signInFailingDraft } from "../attempt-alerts/analytics-rules.ts"
-import { runCritical } from "../attempt-alerts/engine.ts"
+import { channelHealthDraft, runCritical } from "../attempt-alerts/engine.ts"
 
 const NOW = new Date("2026-11-28T10:07:00.000Z")
 const T = "11111111-1111-4111-8111-111111111111"
@@ -186,4 +186,31 @@ Deno.test("runCritical: evaluates the three 224 rules with the contract paramete
   assertEquals(args("analytics_alert_paywall_silent").p_min_baseline, 5)
   assertEquals(r.created, 2)
   assert(r.deliveries_failed >= 2, "telegram 500s counted as failed deliveries, run still ok")
+})
+
+// ── channel_health (migration 243) ────────────────────────────────────────────────────────────────────
+Deno.test("channelHealthDraft: one per tenant per day, names the failing channels, inbox-visible copy", () => {
+  const d = channelHealthDraft(
+    { tenant_id: T, alerts: 3, failed_deliveries: 7, channels: ["email", "slack"], first_at: "2026-11-28T05:00:00Z", last_at: NOW.toISOString() },
+    NOW,
+  )
+  assertEquals(d.kind, "channel_health")
+  assertEquals(d.severity, "critical")
+  assertEquals(d.dedupeKey, "day-2026-11-28")
+  assertStringIncludes(d.title, "aren't being delivered")
+  assertStringIncludes(d.body, "(email, slack)")
+  assertStringIncludes(d.body, "only channel still working")
+  assertEquals(d.payload!.failed_deliveries, 7)
+})
+
+Deno.test("runCritical: raises channel_health when alert_channel_health returns a tenant, with the contract params", async () => {
+  const db = fakeDb({
+    alert_channel_health: [{ tenant_id: T, alerts: 2, failed_deliveries: 4, channels: ["slack"], first_at: NOW.toISOString(), last_at: NOW.toISOString() }],
+  })
+  const r = await runCritical(db, NOW, fetchThat(200))
+  assertEquals(r.errors, [])
+  assert(db.recorded.some((a) => a.p_kind === "channel_health"), "channel_health recorded (inbox-visible)")
+  const args = db.calls.find((c) => c.fn === "alert_channel_health")!.args
+  assertEquals(args.p_window_min, 360)
+  assertEquals(args.p_min_alerts, 2)
 })
