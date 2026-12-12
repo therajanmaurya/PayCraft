@@ -3,6 +3,8 @@
  * spends the AI budget), forwards to the attempt-insights function with the service role, and surfaces the
  * function's own response shape/status (the weekly dedupe inside the function is the rate-limit).
  */
+export {} // module scope: keep `POST` etc. out of the global test namespace (tsc --noEmit over all tests)
+
 let membershipRole: string | null = "owner"
 const maybeSingle = jest.fn(async () => ({ data: membershipRole ? { role: membershipRole } : null }))
 const chain = { select: () => chain, eq: () => chain, maybeSingle } as Record<string, unknown>
